@@ -1411,13 +1411,80 @@ function paintRangesIn(pane) {
 }
 
 /*
+ * **いま本文に入っている印の素性。** 控え（キャッシュ）ではなく本文を読む。
+ * 本文は view.js の4箇所で差し替わるので、控えを持つと古くなる。
+ *
+ * id ごとに class と包んでいる文字を集める。1つの記録が複数の mark に分かれて
+ * 入ることがあるため（wrapInMap は文節ごとに包む）。区切りの印は中身を持たない。
+ */
+function domRangeSig(el) {
+  const by = new Map();
+  for (const m of $$('mark[data-range-id], span[data-slash-id]', el)) {
+    const id = m.dataset.rangeId || m.dataset.slashId;
+    const o = by.get(id) || { cls: m.className, text: '' };
+    o.text += m.textContent;
+    by.set(id, o);
+  }
+  return [...by.entries()]
+    .map(([id, o]) => id + '\u0001' + o.cls + '\u0001' + o.text)
+    .sort().join('\u0002');
+}
+
+/** これから描く印の素性。domRangeSig と同じ形に揃える（placeRange の class と同じ） */
+function wantRangeSig(lawId, anchor) {
+  const out = [];
+  for (const r of state.ranges.values()) {
+    if (!r || r.lawId !== lawId || r.anchor !== anchor) continue;
+    const cls = isSlash(r)
+      ? 'slash' + (r.kind === 'dslash' ? ' dslash' : '')
+      : 'rng' + (r.color ? ' rng-' + r.color : '') + (r.memo ? ' has-memo' : '');
+    out.push(r.id + '\u0001' + cls + '\u0001' + (isSlash(r) ? '' : (r.text || '')));
+  }
+  return out.sort().join('\u0002');
+}
+
+/*
  * 1つの条項号ぶんの文言注釈だけを塗り直す（repaintNote と同じ理由）。
  *
  * 要確認の一覧は全体を見て作るので、この条項号ぶんだけ入れ替える。
+ *
+ * **ifChanged を立てると、描く絵が変わらないときは本文を触らない。**
+ *
+ * iOS Safari では、本文の見た目が変わると法令全体ぶんの処理が走る。会社法
+ * （要素 23,512）で1回 約710ms。色を押す経路はここを2回通っていた——押した
+ * 直後（createRangeFrom）と、保存が終わった後（saveRange）。2回目は1回目と
+ * 同じ絵を描き直すだけなので、**丸損だった。**
+ *
+ * 実機（iPhone 13 / iOS 18.6）で心拍の空きを数えて確かめた：
+ *   717ms の止まり → 8ms おいて → 707ms の止まり（合計 1,490ms）
+ * 手順と数字は measure/README.md。
+ *
+ * 立てるのは保存後の1回だけにしてある。版移行・区切りの印・削除など他の経路は
+ * 従来どおり無条件に塗る（それらは絵が変わる前提で呼ばれる）。
+ *
+ * **文言メモはこの呼び出しに全面的に依存している。** 打っている間は塗り直しを
+ * 一度も呼ばない（annot.js の memo.oninput）。点線の下線（has-memo）が出るのは
+ * 保存後のここだけなので、素性に memo の有無を必ず含めること。
  */
-function repaintRangesAt(lawId, anchor) {
+function repaintRangesAt(lawId, anchor, ifChanged) {
   const panes = livePanes().filter(p => p.current && p.current.lawId === lawId);
   if (!panes.length) return;          // 開いていない法令。要確認の一覧も動かさない
+
+  if (ifChanged) {
+    /*
+     * 判定で落ちたら、黙って塗らないのが最悪である（点線が出ない・一覧が古い）。
+     * **落ちたら塗る側に倒す。**
+     */
+    let same = false;
+    try {
+      const want = wantRangeSig(lawId, anchor);
+      same = panes.every(pane => {
+        const el = findAnchorEl(anchor, pane);
+        return el && domRangeSig(el) === want;
+      });
+    } catch (e) { same = false; }
+    if (same) return;                 // 描く絵が同じ。本文も要確認の一覧も触らない
+  }
 
   state.orphanRanges = state.orphanRanges
     .filter(r => !(r.lawId === lawId && r.anchor === anchor));
@@ -1739,7 +1806,10 @@ async function saveRange(rec) {
   }
   saveFailures.delete('range:' + rec.id);         // 保存できたので、前の失敗は解く
   state.ranges.set(rec.id, out);
-  repaintRangesAt(rec.lawId, rec.anchor);         // 触った条項号だけ（repaintNote と同じ理由）
+  // 触った条項号だけ（repaintNote と同じ理由）。
+  // **第3引数：押した直後に描いた絵と同じなら本文を触らない。**
+  // iOS で 約710ms の止まりが1回ぶん消える（repaintRangesAt の註）
+  repaintRangesAt(rec.lawId, rec.anchor, true);
   renderMarkList();
   renderFilterPicker();
   /*
