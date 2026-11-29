@@ -1486,8 +1486,8 @@ function measureHeadings(pane) {
  *
  * **ここは幅の変化しか拾わない。** 文字サイズ・行間・注釈の大きさ、本文に
  * 挟んだ札の高さは、幅が同じままで位置を変える。それらをこの入口に相乗り
- * させてはいけない（表示設定は scheduleViewGeometry、札は flushInline が
- * 自分で測り直す）。
+ * させてはいけない（表示設定は applyView が自分で測り直し、札は flushInline
+ * が自分で測り直す）。
  */
 let remeasureTimer = 0;
 
@@ -2683,11 +2683,11 @@ function loadView() {
 /*
  * 表示設定を画面に効かせる。
  *
- * defer を立てると、位置の測り直しだけを後回しにする（下の
- * scheduleViewGeometry の註）。CSS・設定欄の見た目・localStorage への保存は
- * **どちらの場合も即座に行う。** 遅らせるのは測る仕事だけである。
+ * **呼べば必ず本文の見た目が変わる。** iOS Safari は描く結果が変わるたびに
+ * 本文を塗り直すので、会社法ではおよそ1秒かかる。だから**1回の操作では
+ * 1回しか呼ばない。** つまみは指を離すまで呼ばない（wireView の註）。
  */
-function applyView(v, defer) {
+function applyView(v) {
   const root = document.documentElement;
   root.style.setProperty('--font-body', FONT_STACKS[v.font] || FONT_STACKS.mincho);
   root.style.setProperty('--text-size', v.size + 'px');
@@ -2720,17 +2720,11 @@ function applyView(v, defer) {
   /*
    * 字組みが変われば要素の位置も変わるので、位置の表を作り直す。
    *
-   * **ここで直に測ってはいけない場合がある。** つまみ（文字サイズ・行間・
-   * 注釈の大きさ）は1目盛りごとに input を投げるので、民法では1目盛りあたり
-   * 1,050条＋目次185件の矩形を読むことになる。しかも直前に CSS 変数を
-   * 書き換えているので、そのたびに本文全体の配置が確定するまで待つ。
-   * **本文に挟んだ札で同じ形の重さを踏んだ**（v126〜v128）。
-   *
-   * 押して決める設定（書体・字幅・注釈の出し方・色・括弧・枠）は1回で
-   * 終わるので即座に測る。遅らせても得がない。
+   * **ここは必ず1回で済む。** 前はつまみが1目盛りごとに applyView を呼んで
+   * いたので、測り直しだけを 150ms 遅らせる仕掛けを持っていた。いまは
+   * つまみが離すまで applyView を呼ばないので、遅らせる相手がいない。
    */
-  if (defer) scheduleViewGeometry();
-  else { clearTimeout(viewGeomTimer); viewGeomTimer = 0; refreshViewGeometry(); }
+  refreshViewGeometry();
 }
 
 /*
@@ -2749,42 +2743,6 @@ function applyView(v, defer) {
 function refreshViewGeometry() {
   for (const pane of livePanes()) { measureHeadings(pane); updateCrumb(pane); }
   positionPopover();
-}
-
-/*
- * つまみを動かしている間は測らず、止まってから一度だけ測る。
- *
- * **remeasureSoon には相乗りできない。** あちらは幅が変わった面だけを測る
- * （スマホのキーボードが出入りするたびに全条を測り直すのを止めるため）。
- * 文字サイズを変えても幅は変わらないので、呼んでも何も測り直されない。
- * あちらに「幅を見ない」道を足すと、1つのタイマーが2つの役を兼ねる。
- *
- * **待ちを入れたら、それを迂回する道を数えること。** applyView の呼び出しは
- * 11か所（つまみ3・押して決める設定6・初期値に戻す1・起動時1）。遅らせるのは
- * つまみの3つだけで、残りは即座に測り、預かっている予約も取り消して吸収する。
- * 離した瞬間（change）に flushViewGeometry で確定するので、止まったままに
- * ならない。
- */
-let viewGeomTimer = 0;
-let viewGeomPending = false;
-
-function scheduleViewGeometry() {
-  viewGeomPending = true;
-  clearTimeout(viewGeomTimer);
-  viewGeomTimer = setTimeout(() => {
-    viewGeomTimer = 0;
-    viewGeomPending = false;
-    refreshViewGeometry();
-  }, 150);
-}
-
-/** 預かっている測り直しを今すぐ。つまみを離したときに呼ぶ。 */
-function flushViewGeometry() {
-  clearTimeout(viewGeomTimer);
-  viewGeomTimer = 0;
-  if (!viewGeomPending) return;          // すでに測ってある
-  viewGeomPending = false;
-  refreshViewGeometry();
 }
 
 function wireView() {
@@ -2846,19 +2804,58 @@ function wireView() {
     applyView(view);
   });
   /*
-   * つまみは1目盛りごとに input を投げる。**位置の測り直しだけを後回しにする**
-   * （applyView の第2引数。中身は scheduleViewGeometry の註）。
-   * 離した瞬間（change）に預かっている測り直しを確定させる。キーボードの
-   * 矢印でも change は来るので、触り方で取りこぼさない。
+   * **つまみは、指を離すまで本文に当てない。**
+   *
+   * 1目盛りごとに input が来て、そのたびに CSS 変数を書き換えていた。
+   * iOS Safari は描く結果が変わるたびに本文を塗り直すので、会社法では
+   * 1目盛り 816〜1,216ms、4目盛り動かすと 4,548ms 止まっていた
+   * （measure の ㊽、2026-11-29 実機）。**離す動作そのものは 33ms** なので、
+   * 当てるのを遅らせても何も足されない。素直に3.8倍速くなる。
+   *
+   * 動かしている間は数字だけを書き換える。本文にも localStorage にも触らない。
+   * 失うのは「指を動かしながら本文が変わる」ことだけで、数字は出ている。
+   *
+   * 当てる切っ掛けは複数置く。**同じ値を当て直す費用は 0 と実機で測ってある**
+   * （0.0 / 0.0 / 2.0 ms）ので、重なっても払いは増えない。iOS のつまみで
+   * change が必ず来るとは確かめられていない（Codex の指摘）ので、1本に賭けない。
    */
-  $('#size-range').oninput = e => { view.size = Number(e.target.value); applyView(view, true); };
-  $('#leading-range').oninput = e => { view.leading = Number(e.target.value); applyView(view, true); };
-  $('#annot-range').oninput = e => { view.annotSize = Number(e.target.value); applyView(view, true); };
-  for (const id of ['#size-range', '#leading-range', '#annot-range']) {
-    // applyView は呼ばない。設定はもう入っている。要るのは測り直しだけ
-    $(id).onchange = () => flushViewGeometry();
+  let slidePending = null;
+
+  function commitSlides() {
+    if (!slidePending) return;
+    const p = slidePending;
+    slidePending = null;
+    if (p.size !== undefined) view.size = p.size;
+    if (p.leading !== undefined) view.leading = p.leading;
+    if (p.annotSize !== undefined) view.annotSize = p.annotSize;
+    applyView(view);
   }
-  $('#view-reset').onclick = () => { view = { ...VIEW_DEFAULT }; applyView(view); };
+
+  const wireSlide = (key, id, show) => {
+    const el = $(id);
+    el.oninput = e => {
+      const n = Number(e.target.value);
+      (slidePending || (slidePending = {}))[key] = n;
+      show(n);
+    };
+    el.onchange = commitSlides;
+  };
+  wireSlide('size', '#size-range', n => { $('#size-val').textContent = n + 'px'; });
+  wireSlide('leading', '#leading-range',
+    n => { $('#leading-val').textContent = (n / 10).toFixed(1); });
+  wireSlide('annotSize', '#annot-range', n => { $('#annot-val').textContent = n + 'px'; });
+  /*
+   * 指がつまみの外へ出てから離れることがあるので、文書でも受ける。
+   * 預かっていなければ何もしないので、ふだんの触り方の邪魔にはならない。
+   */
+  for (const ev of ['pointerup', 'pointercancel', 'touchend']) {
+    document.addEventListener(ev, commitSlides, { passive: true });
+  }
+  $('#view-reset').onclick = () => {
+    slidePending = null;                 // 仮の値ごと既定へ戻す
+    view = { ...VIEW_DEFAULT };
+    applyView(view);
+  };
 
   applyView(view);
 }
