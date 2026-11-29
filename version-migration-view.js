@@ -374,7 +374,7 @@ function paintVersionMigrationNote(note, rec, opts) {
     : n ? 'この版に付けた注釈は ' + n + '件です'
     : 'この版に注釈はまだありません';
   note.innerHTML = (o.prefix || '')
-    + '<span>' + esc(o.lead || '固定した版です。') + esc(head) + '</span>'
+    + '<span>' + esc(o.lead !== undefined ? o.lead : '固定した版です。') + esc(head) + '</span>'
     + (canCopy
       ? '<button type="button" class="mini vmig-open">注釈を写す</button>'
       : n && !swapId ? '<span class="warn">写し先になる版が手元にありません</span>' : '')

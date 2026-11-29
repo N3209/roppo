@@ -22,7 +22,7 @@ const API = 'https://laws.e-gov.go.jp/api/2';
  * 画面に出しておけば一目で分かる。publish.js が sw.js と食い違っていないかを
  * 確かめるので、片方だけ上げ忘れることはない。
  */
-const APP_VERSION = 'v132';
+const APP_VERSION = 'v133';
 
 
 /*
@@ -558,6 +558,16 @@ async function apiCurrentRevision(lawId) {
   const it = (d.laws || d.items || [])[0] || {};
   const ri = it.revision_info || {};
   if (!ri.law_revision_id) return null;
+  /*
+   * **返ってきたものが、聞いた法令のものか確かめる。**
+   *
+   * 先頭をそのまま採っていた（Codex の3回目の指摘）。?law_id= で絞っては
+   * いるが確かめていないので、違うものが返れば別の法令の版を「現行」として
+   * 配ることになる。ここは本文を書き替える判断の土台なので、確かめる。
+   * 版IDは <法令ID>_<施行日>_<改正法> の形なので、頭で見る。
+   * 合わなければ null。呼ぶ側は日付での判定に落とす。
+   */
+  if (String(ri.law_revision_id).split('_')[0] !== lawId) return null;
   return {
     law_revision_id: ri.law_revision_id,
     amendment_enforcement_date: ri.amendment_enforcement_date || '',

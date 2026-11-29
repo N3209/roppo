@@ -549,7 +549,7 @@ async function runSync() {
      * 失敗しても読むのに差し支えないので、黙って諦める（checkStaleBodies
      * の中で捕まえている）。
      */
-    await checkStaleBodies();
+    const known = await checkStaleBodies();
     const stale = Object.keys(staleBody).length;
     if (stale) {
       toast('本文が他の端末と食い違う法令が ' + stale + '件あります。'
@@ -566,6 +566,17 @@ async function runSync() {
           await openLaw(pane.current.lawId, null, pane.el.scrollTop, pane);
         }
       }
+    } else if (known && typeof refreshLawNotices === 'function') {
+      /*
+       * **食い違いが無くなったときも描き直す。**
+       *
+       * ここが無かったので、直っても帯が残り続けた。利用者は「押しても
+       * 効かない」と読み、実際には効いていた（2026-11-29、実機で）。
+       * 本文を作り直すと高いので、切り出した帯だけを描く（view.js の
+       * refreshLawNotices）。known が偽なら目録が読めていないので、
+       * 何も言わずに前の帯を残す。
+       */
+      refreshLawNotices();
     }
   }
 }
@@ -982,11 +993,15 @@ async function missingLaws() {
  * 持っていない法令はここでは扱わない。それは missingLaws の話である。
  */
 async function staleBodies() {
-  let inv = {};
-  try {
-    const rec = await store.getMeta(LAW_INV_KEY);
-    inv = (rec && rec.value) || {};
-  } catch (e) { return []; }
+  /*
+   * **読めなかったときに空を返さない。**
+   *
+   * 空配列は「食い違い0件」と見分けが付かない。呼ぶ側はそれを「直った」と
+   * 読んで帯を消す。**警告を黙らせる向きの誤りなので、投げて知らせる**
+   * （Codex の3回目の指摘2）。
+   */
+  const invRec = await store.getMeta(LAW_INV_KEY);
+  const inv = (invRec && invRec.value) || {};
 
   const mine = new Map(state.laws.map(l => [l.lawId, l]));
   const out = new Map();
@@ -1020,13 +1035,28 @@ async function staleBodies() {
  */
 let staleBody = {};
 
+/*
+ * 食い違いの一覧を描いた回数。**遅れて返った問い合わせを捨てるため。**
+ * 画面を閉じたあとや描き直したあとに古い応答が届いても、触らせない
+ * （Codex の3回目の指摘3）。
+ */
+let staleToken = 0;
+
 async function checkStaleBodies() {
   try {
     const list = await staleBodies();
     const map = {};
     for (const s of list) map[s.lawId] = s;
     staleBody = map;
-  } catch (e) { /* 分からないときは何も出さない */ }
+    return true;
+  } catch (e) {
+    /*
+     * 分からないときは**前の判定をそのまま保つ。** 空にすると、目録が
+     * 読めなかっただけで「食い違いは無い」と言うことになる。
+     * 取れたかどうかを返すので、帯を描き直すかは呼ぶ側が決める。
+     */
+    return false;
+  }
 }
 
 /** その法令の本文が古いと分かっているか。分かっていなければ null。 */
@@ -1075,11 +1105,96 @@ async function takeStaleBody(lawId, pick) {
   delete staleBody[lawId];
 }
 
+/*
+ * 候補の文字だけで、どちらへ動くのか分かるか。
+ *
+ * 文字は施行日しか出していないので、**同じ日の版が2つあると同じ文字になる。**
+ * 手元と候補が同日のときだけでなく、**候補どうしが同日のとき**も起きる
+ * （手元が 2024-04-01、候補が 2026-10-01 の2版、など）。私は前者しか見て
+ * いなかった（Codex の3回目の指摘1）。施行日を持たない候補も区別できない。
+ */
+function staleLabelsAmbiguous(oursEnforced, picks) {
+  const seenDate = new Set();
+  const dates = picks.map(o => o.enforced || '');
+  if (oursEnforced) dates.push(oursEnforced);
+  for (const d of dates) {
+    if (!d) return true;
+    if (seenDate.has(d)) return true;
+    seenDate.add(d);
+  }
+  return false;
+}
+
+/*
+ * 並べたものを見分ける短い印。
+ *
+ * **まず改正法のIDで見分ける。** 版IDは <法令ID>_<施行日>_<改正法> なので、
+ * 同じ施行日の版はここだけが違う。「版を選ぶ」の一覧は改正法名を出している
+ * のに、ここは施行日しか出していなかった。それが同じ文字のボタンの正体。
+ *
+ * 改正法で分からないときは版IDの末尾に落とすが、**8文字で足りると決めて
+ * かからない。** 末尾が同じ別IDで表示が衝突する（Codex の3回目の指摘）。
+ */
+function revMarks(revs) {
+  const list = [...new Set(revs.map(String))];
+  const amend = list.map(r => r.split('_')[2] || '');
+  if (amend.every(Boolean) && new Set(amend).size === amend.length) {
+    return new Map(list.map((r, i) => [r, '改正法 ' + amend[i]]));
+  }
+  for (let n = 8; n <= 64; n++) {
+    const tails = list.map(r => r.slice(-n));
+    if (new Set(tails).size === tails.length) {
+      return new Map(list.map((r, i) => [r, '版ID ' + tails[i]]));
+    }
+  }
+  return new Map(list.map(r => [r, '版ID ' + r]));
+}
+
+/*
+ * 文字で区別が付かないときだけ、e-Gov に「いま効いている版」を聞く。
+ *
+ * 聞くのは食い違っていて、かつ同じ文字になるときだけなので、ふだんは通信
+ * しない。**取れなかったときは札を出さず、そう言う。** 札が無いことを
+ * 「現行ではない」の証拠にしない（Codex の3回目の指摘3）。
+ */
+async function markCurrentPick(s, picksBox, token) {
+  const rec = state.laws.find(l => l.lawId === s.lawId);
+  if (!rec || lawOrigin(rec) !== 'egov') return;
+  let cur = null;
+  try { cur = await apiCurrentRevision(s.lawId); } catch (e) { cur = null; }
+  if (token !== staleToken || !picksBox.isConnected) return;
+  const say = text => {
+    const p = document.createElement('div');
+    p.className = 'hint';
+    p.textContent = text;
+    picksBox.appendChild(p);
+  };
+  if (!cur || !cur.law_revision_id) {
+    say('どれがいま効いている版かは確かめられませんでした。'
+      + '通信できるときに、もう一度開いてください');
+    return;
+  }
+  for (const b of picksBox.querySelectorAll('button[data-rev]')) {
+    const now = b.dataset.rev === cur.law_revision_id;
+    b.textContent = (now ? 'いま効いている版　' : 'いまは効いていない版　')
+      + b.dataset.base + 'に合わせる';
+  }
+  if (s.ours && s.ours === cur.law_revision_id) {
+    say('この端末の版が、いま効いている版です');
+  }
+}
+
 async function renderStale() {
+  const token = ++staleToken;
   const box = $('#stale-box');
   const list = $('#stale-list');
   if (!box || !list) return;
-  const miss = await staleBodies();
+  let miss;
+  try {
+    miss = await staleBodies();
+  } catch (e) {
+    return;          // 読めなかったときは、いまの表示をそのまま残す
+  }
   box.hidden = !miss.length;
   if (!miss.length) return;
 
@@ -1095,20 +1210,36 @@ async function renderStale() {
      */
     const seen = new Map();
     for (const o of s.others) if (o.rev && !seen.has(o.rev)) seen.set(o.rev, o);
+    const picks = [...seen.values()];
+    /*
+     * 文字だけで、どちらへ動くのか分かるか。分からないなら印を併記する。
+     * **手元の方にも併記する。** 片方だけに出しても見比べられない。
+     */
+    const marks = staleLabelsAmbiguous(s.oursEnforced || '', picks)
+      ? revMarks([...picks.map(o => o.rev), s.ours].filter(Boolean))
+      : null;
+    const markOf = rev => (marks && marks.get(String(rev))) || '';
     const d = document.createElement('div');
     d.className = 'r';
-    const mine = s.oursEnforced ? s.oursEnforced + ' 施行の版'
+    const myMark = markOf(s.ours);
+    const mine = s.oursEnforced
+      ? s.oursEnforced + ' 施行の版' + (myMark ? '（' + myMark + '）' : '')
       : s.ours ? '版ID ' + String(s.ours).slice(-8) : '版の記録なし';
     d.innerHTML = `<div class="info"><div class="name">${esc(s.lawTitle)}</div>`
       + `<div class="sub">${esc('この端末は ' + mine + invAge(s.at))}</div></div>`;
     const box = document.createElement('div');
     box.className = 'stale-picks';
-    for (const o of seen.values()) {
+    for (const o of picks) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'mini';
-      b.textContent = (o.enforced ? o.enforced + ' 施行の版' : '版ID ' + String(o.rev).slice(-8))
-        + 'に合わせる';
+      const mark = markOf(o.rev);
+      b.dataset.rev = o.rev;
+      /* 施行日が無いときは印そのものを出す。括弧で二重に出さない */
+      b.dataset.base = o.enforced
+        ? o.enforced + ' 施行の版' + (mark ? '（' + mark + '）' : '')
+        : (mark || '版ID ' + String(o.rev).slice(-8));
+      b.textContent = b.dataset.base + 'に合わせる';
       b.onclick = async () => {
         b.disabled = true; b.textContent = '取得中…';
         try {
@@ -1116,7 +1247,15 @@ async function renderStale() {
           await refreshLawList();
           if (typeof afterSwapRefresh === 'function') await afterSwapRefresh(s.lawId);
           toast(`「${s.lawTitle}」の本文を取り直しました`);
-          await checkStaleBodies();
+          /*
+           * **再検査の結果を帯へ反映する。ここが抜けていた。**
+           *
+           * afterSwapRefresh は staleBody を消した直後に本文を描き直すので、
+           * この再検査で3台目との食い違いが復活しても帯に出ない。
+           * 同期のあとと逆向きの抜けで、**こちらは「食い違っているのに黙る」**。
+           */
+          const still = await checkStaleBodies();
+          if (still && typeof refreshLawNotices === 'function') refreshLawNotices();
           await renderStale();
         } catch (e) {
           b.disabled = false; b.textContent = '再試行';
@@ -1125,6 +1264,8 @@ async function renderStale() {
       };
       box.appendChild(b);
     }
+    /* 待たずに続ける。一覧を問い合わせで塞がない */
+    if (marks) markCurrentPick(s, box, token);
     d.appendChild(box);
     list.appendChild(d);
   }
